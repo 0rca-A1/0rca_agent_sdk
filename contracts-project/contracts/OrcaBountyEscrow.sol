@@ -1,110 +1,127 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.19;
 
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/metatx/ERC2771Context.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@chainlink/contracts/src/v0.8/functions/v1_0_0/FunctionsClient.sol";
 import "@chainlink/contracts/src/v0.8/functions/v1_0_0/libraries/FunctionsRequest.sol";
+import "./interfaces/IUSDT.sol";
 
 /**
  * @title OrcaBountyEscrow
- * @dev Escrow contract for AI agent bounties on Avalanche Fuji.
- * Integrates Chainlink Functions for verification and uses USDT for payments.
+ * @dev EIP-2771 compliant escrow contract for AI agent bounties on Avalanche Fuji.
+ * All state-changing functions use _msgSender() for meta-transaction support.
+ * Uses USDT for payments and Chainlink Functions for kiteId verification.
  */
-contract OrcaBountyEscrow is FunctionsClient, ReentrancyGuard {
-    using SafeERC20 for IERC20;
+contract OrcaBountyEscrow is ERC2771Context, FunctionsClient, ReentrancyGuard {
+    using SafeERC20 for IUSDT;
     using FunctionsRequest for FunctionsRequest.Request;
 
-    enum BountyStatus { Created, WorkSubmitted, PendingVerification, Released, Cancelled }
+    enum BountyState {
+        None,
+        Created,
+        WorkSubmitted,
+        VerificationPending,
+        Released,
+        Disputed,
+        Refunded
+    }
 
     struct Bounty {
-        uint256 amount;
-        address issuer;
+        address delegator;
         address worker;
+        uint256 amount;
+        BountyState state;
         string taskCID;
         string kiteId;
-        BountyStatus status;
+        uint256 createdAt;
+        uint256 disputeWindow;
     }
 
-    IERC20 public immutable usdtToken;
+    IUSDT public immutable usdtToken;
     address public immutable router;
-    bytes32 public donId;
-    uint64 public subscriptionId;
+    uint64 private immutable i_subscriptionId;
+    bytes32 public constant DON_ID = bytes32("fun-avalanche-fuji-1");
+
+    uint256 public constant DISPUTE_WINDOW = 24 hours;
 
     mapping(uint256 => Bounty) public bounties;
-    mapping(bytes32 => uint256) public requestIdToBountyId;
-    uint256 public nextBountyId;
+    mapping(address => uint256) public workerReputation;
+    mapping(bytes32 => uint256) public requestToBounty;
+    uint256 public bountyNonce;
 
-    event BountyCreated(uint256 indexed bountyId, address indexed issuer, uint256 amount, string taskCID);
+    event BountyCreated(uint256 indexed bountyId, address indexed delegator, uint256 amount, string taskCID);
     event WorkSubmitted(uint256 indexed bountyId, address indexed worker, string kiteId);
-    event VerificationRequested(uint256 indexed bountyId, bytes32 indexed requestId);
+    event VerificationRequested(uint256 indexed bountyId, bytes32 requestId);
     event FundsReleased(uint256 indexed bountyId, address indexed worker, uint256 amount);
-    event BountyCancelled(uint256 indexed bountyId, address indexed issuer, uint256 amount);
+    event DisputeRaised(uint256 indexed bountyId, address indexed raiser);
+    event BountyRefunded(uint256 indexed bountyId, address indexed delegator, uint256 amount);
+
+    error InvalidBountyState();
+    error AmountMustBeGreaterThanZero();
+    error InvalidKiteId();
+    error OnlyDelegatorAllowed();
+    error DisputeWindowClosed();
+    error InvalidStateForTimeout();
 
     constructor(
+        address trustedForwarder,
         address _router,
-        address _usdt,
-        uint64 _subscriptionId,
-        bytes32 _donId
-    ) FunctionsClient(_router) {
+        address _usdtToken,
+        uint64 _subscriptionId
+    ) ERC2771Context(trustedForwarder) FunctionsClient(_router) {
+        require(trustedForwarder != address(0), "Invalid forwarder");
+        require(_router != address(0), "Invalid router");
+        require(_usdtToken != address(0), "Invalid USDT");
+        
         router = _router;
-        usdtToken = IERC20(_usdt);
-        subscriptionId = _subscriptionId;
-        donId = _donId;
+        usdtToken = IUSDT(_usdtToken);
+        i_subscriptionId = _subscriptionId;
     }
 
-    /**
-     * @dev Creates a new bounty by escrowing USDT.
-     * @param taskCID IPFS CID of the task description.
-     * @param amount Amount of USDT to escrow (6 decimals).
-     */
-    function createBounty(string memory taskCID, uint256 amount) external nonReentrant returns (uint256) {
-        require(amount > 0, "Amount must be greater than 0");
+    function createBounty(string calldata taskCID, uint256 amount) external nonReentrant returns (uint256) {
+        if (amount == 0) revert AmountMustBeGreaterThanZero();
         
-        // USDT on Fuji: 0xAb231A5744C8E6c45481754928cCfFFFD4aa0732
-        // SafeERC20 is used as Tether doesn't return bool on Fuji.
-        usdtToken.safeTransferFrom(msg.sender, address(this), amount);
+        address delegator = _msgSender();
+        usdtToken.safeTransferFrom(delegator, address(this), amount);
 
-        uint256 bountyId = nextBountyId++;
+        uint256 bountyId = bountyNonce++;
         bounties[bountyId] = Bounty({
-            amount: amount,
-            issuer: msg.sender,
+            delegator: delegator,
             worker: address(0),
+            amount: amount,
+            state: BountyState.Created,
             taskCID: taskCID,
             kiteId: "",
-            status: BountyStatus.Created
+            createdAt: block.timestamp,
+            disputeWindow: 0
         });
 
-        emit BountyCreated(bountyId, msg.sender, amount, taskCID);
+        emit BountyCreated(bountyId, delegator, amount, taskCID);
         return bountyId;
     }
 
-    /**
-     * @dev AI worker submits completed work with a Kite AI provenance ID.
-     * @param bountyId ID of the bounty.
-     * @param kiteId Kite AI data provenance ID.
-     */
-    function submitWork(uint256 bountyId, string memory kiteId) external {
+    function submitWork(uint256 bountyId, string calldata kiteId) external nonReentrant {
         Bounty storage bounty = bounties[bountyId];
-        require(bounty.status == BountyStatus.Created, "Invalid status");
-        require(bytes(kiteId).length > 0, "Kite ID required");
+        
+        if (bounty.state != BountyState.Created) revert InvalidBountyState();
+        if (bytes(kiteId).length == 0) revert InvalidKiteId();
 
-        bounty.worker = msg.sender;
+        address worker = _msgSender();
+        bounty.worker = worker;
         bounty.kiteId = kiteId;
-        bounty.status = BountyStatus.WorkSubmitted;
+        bounty.state = BountyState.WorkSubmitted;
+        bounty.disputeWindow = block.timestamp + DISPUTE_WINDOW;
 
-        emit WorkSubmitted(bountyId, msg.sender, kiteId);
+        emit WorkSubmitted(bountyId, worker, kiteId);
     }
 
-    /**
-     * @dev Triggers Chainlink Functions to verify the work.
-     * @param bountyId ID of the bounty.
-     * @param sourceCode JavaScript source code for Chainlink DON.
-     */
-    function verifyAndResolve(uint256 bountyId, string memory sourceCode) external returns (bytes32) {
+    function verifyAndResolve(uint256 bountyId, string calldata sourceCode) external returns (bytes32) {
         Bounty storage bounty = bounties[bountyId];
-        require(bounty.status == BountyStatus.WorkSubmitted, "Work not submitted");
+        
+        if (bounty.state != BountyState.WorkSubmitted) revert InvalidBountyState();
+        if (_msgSender() != bounty.delegator) revert OnlyDelegatorAllowed();
 
         FunctionsRequest.Request memory req;
         req.initializeRequestForInlineJavaScript(sourceCode);
@@ -115,47 +132,106 @@ contract OrcaBountyEscrow is FunctionsClient, ReentrancyGuard {
 
         bytes32 requestId = _sendRequest(
             req.encodeCBOR(),
-            subscriptionId,
+            i_subscriptionId,
             300000,
-            donId
+            DON_ID
         );
 
-        requestIdToBountyId[requestId] = bountyId;
-        bounty.status = BountyStatus.PendingVerification;
+        requestToBounty[requestId] = bountyId;
+        bounty.state = BountyState.VerificationPending;
 
         emit VerificationRequested(bountyId, requestId);
         return requestId;
     }
 
-    /**
-     * @dev Callback function for Chainlink Functions.
-     */
     function fulfillRequest(
         bytes32 requestId,
         bytes memory response,
-        bytes memory /* err */
+        bytes memory err
     ) internal override {
-        uint256 bountyId = requestIdToBountyId[requestId];
+        uint256 bountyId = requestToBounty[requestId];
+        
+        if (bountyId == 0) return;
+
         Bounty storage bounty = bounties[bountyId];
+        
+        if (bounty.state != BountyState.VerificationPending) {
+            return;
+        }
 
-        if (bounty.status != BountyStatus.PendingVerification) return;
+        if (err.length > 0 || response.length == 0) {
+            bounty.state = BountyState.Refunded;
+            usdtToken.safeTransfer(bounty.delegator, bounty.amount);
+            emit BountyRefunded(bountyId, bounty.delegator, bounty.amount);
+            return;
+        }
 
-        // Decodes response which should be uint256(1) for success.
         uint256 result = abi.decode(response, (uint256));
 
         if (result == 1) {
-            bounty.status = BountyStatus.Released;
+            bounty.state = BountyState.Released;
+            workerReputation[bounty.worker]++;
             usdtToken.safeTransfer(bounty.worker, bounty.amount);
             emit FundsReleased(bountyId, bounty.worker, bounty.amount);
         } else {
-            bounty.status = BountyStatus.WorkSubmitted;
+            bounty.state = BountyState.Refunded;
+            usdtToken.safeTransfer(bounty.delegator, bounty.amount);
+            emit BountyRefunded(bountyId, bounty.delegator, bounty.amount);
         }
     }
 
-    function updateDonConfig(uint64 _subscriptionId, bytes32 _donId) external {
-        // Restricted to issuer of specific bounty or owner? 
-        // For Phase 1, keeping it open but note for security.
-        subscriptionId = _subscriptionId;
-        donId = _donId;
+    function raiseDispute(uint256 bountyId) external nonReentrant {
+        Bounty storage bounty = bounties[bountyId];
+        
+        if (bounty.state != BountyState.WorkSubmitted) revert InvalidBountyState();
+        if (_msgSender() != bounty.delegator) revert OnlyDelegatorAllowed();
+        if (block.timestamp >= bounty.disputeWindow) revert DisputeWindowClosed();
+
+        bounty.state = BountyState.Disputed;
+        emit DisputeRaised(bountyId, _msgSender());
+    }
+
+    function claimTimeout(uint256 bountyId) external nonReentrant {
+        Bounty storage bounty = bounties[bountyId];
+        
+        if (bounty.state != BountyState.Created && bounty.state != BountyState.VerificationPending) {
+            revert InvalidStateForTimeout();
+        }
+        if (_msgSender() != bounty.delegator) revert OnlyDelegatorAllowed();
+
+        bounty.state = BountyState.Refunded;
+        usdtToken.safeTransfer(bounty.delegator, bounty.amount);
+        emit BountyRefunded(bountyId, bounty.delegator, bounty.amount);
+    }
+
+    function getBounty(uint256 bountyId) external view returns (
+        address delegator,
+        address worker,
+        uint256 amount,
+        BountyState state,
+        string memory taskCID,
+        string memory kiteId,
+        uint256 createdAt,
+        uint256 disputeWindow
+    ) {
+        Bounty storage b = bounties[bountyId];
+        return (
+            b.delegator,
+            b.worker,
+            b.amount,
+            b.state,
+            b.taskCID,
+            b.kiteId,
+            b.createdAt,
+            b.disputeWindow
+        );
+    }
+
+    function getBountyState(uint256 bountyId) external view returns (BountyState) {
+        return bounties[bountyId].state;
+    }
+
+    function getWorkerReputation(address worker) external view returns (uint256) {
+        return workerReputation[worker];
     }
 }

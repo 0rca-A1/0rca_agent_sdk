@@ -1,40 +1,40 @@
-require('dotenv').config();
+require('dotenv').config({ path: require('path').resolve(__dirname, '..', '.env') });
 require("@nomicfoundation/hardhat-toolbox");
+
+const PRIVATE_KEY = process.env.RELAYER_PRIVATE_KEY || process.env.PRIVATE_KEY || "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+function getAccount() {
+    if (PRIVATE_KEY.startsWith("0x") || PRIVATE_KEY.length === 64) {
+        return PRIVATE_KEY.startsWith("0x") ? PRIVATE_KEY : "0x" + PRIVATE_KEY;
+    }
+    return PRIVATE_KEY;
+}
 
 /** @type import('hardhat/config').HardhatUserConfig */
 module.exports = {
     solidity: {
-        version: "0.8.28",
+        version: "0.8.19",
         settings: {
             optimizer: {
                 enabled: true,
                 runs: 200,
             },
-            viaIR: true,
         },
     },
     networks: {
-        ganache: {
-            url: "http://127.0.0.1:8545",
-            chainId: 1337
-        },
         localhost: {
             url: "http://127.0.0.1:8545",
             chainId: 31337
         },
-        cronosTestnet: {
-            url: "https://evm-t3.cronos.org",
-            chainId: 338,
-            accounts: process.env.PRIVATE_KEY ? [(process.env.PRIVATE_KEY.startsWith("0x") ? process.env.PRIVATE_KEY : "0x" + process.env.PRIVATE_KEY)] : [],
-        },
         fuji: {
-            url: "https://api.avax-test.network/ext/bc/C/rpc",
+            url: process.env.AVALANCHE_RPC_URL || "https://api.avax-test.network/ext/bc/C/rpc",
             chainId: 43113,
-            accounts: process.env.PRIVATE_KEY ? [(process.env.PRIVATE_KEY.startsWith("0x") ? process.env.PRIVATE_KEY : "0x" + process.env.PRIVATE_KEY)] : [],
+            accounts: [getAccount()],
         },
-        avalancheSubnet: {
-            url: "http://127.0.0.1:8545",
-            chainId: 31337, // Matching standard Hardhat node ID for connectivity
+        mainnet: {
+            url: "https://api.avax-test.network/ext/bc/C/rpc",
+            chainId: 43114,
+            accounts: [getAccount()],
         }
     }
 };
