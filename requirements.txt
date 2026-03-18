@@ -1,0 +1,10 @@
+agno
+requests
+flask
+flask-cors
+x402
+crewai
+langchain-google-genai
+litellm
+web3
+python-dotenv
